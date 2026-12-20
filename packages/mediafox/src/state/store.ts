@@ -88,6 +88,9 @@ export class Store implements StateStore {
       updates = result;
     }
 
+    // Keep the public live flag in sync when a playlist ends or the source changes.
+    if (updates.duration !== undefined) updates = { ...updates, isLive: updates.duration === Infinity };
+
     // Track keys being updated to avoid Object.keys() allocation in flushUpdates
     const keys = Object.keys(updates) as Array<keyof PlayerStateData>;
     for (let i = 0; i < keys.length; i++) {

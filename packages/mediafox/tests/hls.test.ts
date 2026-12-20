@@ -2,6 +2,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { HLS } from 'mediabunny';
 import { getMediaDuration, getPlaybackVideoTracks, getTrackDuration } from '../src/sources/input';
 import { SourceManager } from '../src/sources/manager';
+import { Store } from '../src/state/store';
 
 // One silent AAC-LC frame, 44.1 kHz stereo, with an ADTS header.
 const frame = [0xff, 0xf1, 0x50, 0x80, 0x01, 0xbf, 0xfc, 0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c];
@@ -99,4 +100,19 @@ test('HLS thumbnail streams do not appear as duplicate playback qualities', asyn
   } finally {
     sources.dispose();
   }
+});
+
+test('live state follows duration when a stream ends or its playlist is cleared', async () => {
+  const store = new Store();
+  store.updateDuration(Infinity);
+  await Promise.resolve();
+  expect(store.getState().isLive).toBe(true);
+  store.updateDuration(120);
+  await Promise.resolve();
+  expect(store.getState().isLive).toBe(false);
+  store.updateDuration(Infinity);
+  await Promise.resolve();
+  store.clearPlaylist();
+  await Promise.resolve();
+  expect(store.getState().isLive).toBe(false);
 });

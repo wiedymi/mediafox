@@ -45,6 +45,7 @@ export class PlayerCore {
           ...currentState,
           state: 'loading',
           currentTime: options.startTime ?? 0,
+          duration: 0,
           playing: false,
           paused: true,
           ended: false,
