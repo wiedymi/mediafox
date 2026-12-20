@@ -90,6 +90,22 @@ player.on('timeupdate', ({ currentTime }) => {
 });
 ```
 
+## HLS playback
+
+Use a playlist URL with Mediabunny 1.66.8 or later in the 1.x series. The browser needs WebCodecs and access to each playlist, segment and key. For cross-origin video, enable CORS on each of those resources.
+
+```ts
+await player.load('https://example.org/video/master.m3u8');
+const hd = player.getVideoTracks().find(track => track.decodable && track.height === 720);
+if (hd) await player.selectVideoTrack(hd.id);
+
+const dub = player.getAudioTracks().find(track => track.decodable && track.language === 'bel');
+if (dub) await player.selectAudioTrack(dub.id);
+await player.play();
+```
+
+Quality selection is manual. MediaFox excludes thumbnail playlists when regular video tracks exist. It reads bitrate from the playlist and reports 0 for unknown frame rates to avoid sampling every variant. Live streams report an infinite duration until they end. Use `Number.isFinite(player.duration)` before you show a seek bar.
+
 ## Framework Packages
 
 For React applications, use the dedicated React package:

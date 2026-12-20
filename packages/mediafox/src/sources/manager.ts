@@ -1,10 +1,9 @@
 import {
-  ALL_FORMATS,
   BlobSource,
   BufferSource,
   CanvasSink,
   FilePathSource,
-  Input,
+  type Input,
   type InputAudioTrack,
   type InputVideoTrack,
   ReadableStreamSource,
@@ -12,8 +11,8 @@ import {
   UrlSource,
   type WrappedCanvas,
 } from 'mediabunny';
-
 import type { MediaSource } from '../types';
+import { createMediaInput, getMediaDuration, getPlaybackVideoTracks } from './input';
 import type { SourceInfo, SourceManagerOptions } from './types';
 
 /** @internal */
@@ -79,10 +78,7 @@ export class SourceManager {
       throw new TypeError('Unsupported media source type');
     }
 
-    const input = new Input({
-      source,
-      formats: ALL_FORMATS,
-    });
+    const input = createMediaInput(source);
 
     const sourceInfo: SourceInfo = {
       source,
@@ -126,35 +122,23 @@ export class SourceManager {
   }
 
   private async prefetchTrackData(input: Input): Promise<PrefetchedTrackData> {
-    const videoTracks = await input.getVideoTracks();
-    const audioTracks = await input.getAudioTracks();
-
-    const videoTrack = videoTracks.length > 0 ? videoTracks[0] : null;
-    const audioTrack = audioTracks.length > 0 ? audioTracks[0] : null;
-
+    const [videos, audio] = await Promise.all([getPlaybackVideoTracks(input), input.getAudioTracks()]);
+    const videoTrack = videos[0] ?? null;
+    const audioTrack = audio.find((track) => !videoTrack || videoTrack.canBePairedWith(track)) ?? null;
     let canvasSink: CanvasSink | null = null;
     let firstFrame = null;
-    let duration = 0;
 
-    if (videoTrack) {
-      // Check if decodable
-      if (videoTrack.codec !== null && (await videoTrack.canDecode())) {
-        canvasSink = new CanvasSink(videoTrack, { poolSize: 2 });
-
-        // Get first frame
-        const iterator = canvasSink.canvases(0);
-        const result = await iterator.next();
-        firstFrame = result.value ?? null;
-        // Don't close iterator - we'll reuse the sink
+    if (videoTrack && (await videoTrack.canDecode())) {
+      canvasSink = new CanvasSink(videoTrack, { poolSize: 2 });
+      const iterator = canvasSink.canvases(0);
+      try {
+        firstFrame = (await iterator.next()).value ?? null;
+      } finally {
         await iterator.return();
-
-        duration = await videoTrack.computeDuration();
       }
     }
 
-    if (!duration && audioTrack) {
-      duration = await audioTrack.computeDuration();
-    }
+    const duration = await getMediaDuration(input, videoTrack, audioTrack);
 
     return {
       videoTrack,

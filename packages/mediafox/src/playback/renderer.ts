@@ -397,33 +397,34 @@ export class VideoRenderer {
     }
   }
 
-  async setVideoTrack(track: InputVideoTrack): Promise<void> {
+  async setVideoTrack(track: InputVideoTrack, startTime = 0): Promise<void> {
     // Dispose only video track resources, not the renderer
     await this.disposeVideoResources();
 
     // Check if we can decode before throwing
-    if (track.codec === null) {
+    const codec = await track.getCodec();
+    if (codec === null) {
       throw new Error(`Unsupported video codec`);
     }
 
     const canDecode = await track.canDecode();
     if (!canDecode) {
-      throw new Error(`Cannot decode video track with codec: ${track.codec}`);
+      throw new Error(`Cannot decode video track with codec: ${codec}`);
     }
 
     // Check for prefetched data (internal optimization)
     const prefetchedData = consumePrefetchedVideoData(track);
 
     // Store source dimensions for rotation calculations
-    this.sourceWidth = track.displayWidth;
-    this.sourceHeight = track.displayHeight;
+    this.sourceWidth = await track.getDisplayWidth();
+    this.sourceHeight = await track.getDisplayHeight();
 
     // Calculate the video's aspect ratio from its dimensions (only once per track)
-    if (!this.videoAspectRatio && track.displayWidth && track.displayHeight) {
+    if (!this.videoAspectRatio && this.sourceWidth && this.sourceHeight) {
       const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-      const divisor = gcd(track.displayWidth, track.displayHeight);
-      const aspectWidth = track.displayWidth / divisor;
-      const aspectHeight = track.displayHeight / divisor;
+      const divisor = gcd(this.sourceWidth, this.sourceHeight);
+      const aspectWidth = this.sourceWidth / divisor;
+      const aspectHeight = this.sourceHeight / divisor;
       this.videoAspectRatio = `${aspectWidth}/${aspectHeight}`;
 
       // Apply aspect ratio to canvas
@@ -459,8 +460,8 @@ export class VideoRenderer {
     if (this.canvas) {
       // If user provided explicit dimensions, use those
       if (this.options.width !== undefined || this.options.height !== undefined) {
-        const targetWidth = this.options.width ?? track.displayWidth;
-        const targetHeight = this.options.height ?? track.displayHeight;
+        const targetWidth = this.options.width ?? this.sourceWidth;
+        const targetHeight = this.options.height ?? this.sourceHeight;
 
         if (this.canvas.width !== targetWidth || this.canvas.height !== targetHeight) {
           this.canvas.width = targetWidth;
@@ -474,8 +475,8 @@ export class VideoRenderer {
       else if (!this.resizeObserver) {
         // No ResizeObserver and no explicit dimensions, default to video dimensions
         if (this.canvas.width === 0 || this.canvas.height === 0) {
-          this.canvas.width = track.displayWidth;
-          this.canvas.height = track.displayHeight;
+          this.canvas.width = this.sourceWidth;
+          this.canvas.height = this.sourceHeight;
 
           // Apply video aspect ratio if available
           this.updateCanvasAspectRatio();
@@ -505,7 +506,7 @@ export class VideoRenderer {
     this.disposed = false;
 
     // Use prefetched first frame if available for instant display
-    if (prefetchedData?.firstFrame) {
+    if (startTime === 0 && prefetchedData?.firstFrame) {
       this.currentFrame = prefetchedData.firstFrame;
 
       // Render immediately
@@ -530,7 +531,7 @@ export class VideoRenderer {
     } else {
       // Initialize the first frame normally
       try {
-        await this.seek(0);
+        await this.seek(startTime);
       } catch (err) {
         if (this.debug) console.error('Initial seek failed:', err);
       }

@@ -1,5 +1,6 @@
 import type { InputAudioTrack, InputVideoTrack } from 'mediabunny';
 import type { PluginManager } from '../plugins/manager';
+import { getTrackDuration } from '../sources/input';
 import { AudioManager } from './audio';
 import { VideoRenderer } from './renderer';
 import type { RendererType, Rotation } from './renderers';
@@ -58,8 +59,8 @@ export class PlaybackController {
       return;
     }
 
-    await this.videoRenderer.setVideoTrack(track);
-    const duration = await track.computeDuration();
+    await this.videoRenderer.setVideoTrack(track, this.getCurrentTime());
+    const duration = await getTrackDuration(track);
     this.duration = Math.max(this.duration, duration);
   }
 
@@ -84,7 +85,7 @@ export class PlaybackController {
       return;
     }
 
-    const trackDuration = await track.computeDuration();
+    const trackDuration = await getTrackDuration(track);
     const clampedResumeTime = Math.max(0, Math.min(resumeTime, trackDuration));
 
     await this.audioManager.setAudioTrack(track);

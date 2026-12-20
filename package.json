@@ -3,14 +3,14 @@
   "type": "module",
   "devDependencies": {
     "@biomejs/biome": "2.2.4",
-    "mediabunny": "^1.23.0",
+    "mediabunny": "^1.66.8",
     "typescript": "^5.7.0",
     "vitepress": "^2.0.0-alpha.12"
   },
   "private": true,
   "scripts": {
     "build": "bun run --filter @mediafox/core build && bun run --filter @mediafox/react build",
-    "test": "bun run --filter '*' test",
+    "test": "bun test",
     "typecheck": "bun run --filter '*' typecheck",
     "lint": "biome lint --write ./packages",
     "format": "biome format --write ./packages",

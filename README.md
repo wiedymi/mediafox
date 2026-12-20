@@ -12,6 +12,8 @@ A monorepo for MediaFox, a framework-agnostic, TypeScript-first Media Player lib
 bun add @mediafox/core mediabunny
 ```
 
+For HLS playback, pass the playlist URL to `player.load()`. See [quality and audio selection](./packages/mediafox/README.md#hls-playback).
+
 ## Packages
 
 - **[@mediafox/core](./packages/mediafox)** - Core Media Player library

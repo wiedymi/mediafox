@@ -1,11 +1,53 @@
-import type { Input, InputAudioTrack, InputVideoTrack } from 'mediabunny';
+import { HLS, type Input, type InputAudioTrack, type InputTrack, type InputVideoTrack } from 'mediabunny';
 
+import { getPlaybackVideoTracks } from '../sources/input';
 import type { AudioTrackInfo, SubtitleTrackInfo, VideoTrackInfo } from '../types';
 
 import type { SubtitleTrackRegistration, SubtitleTrackResource, TrackManagerState, TrackSelectionEvent } from './types';
 
+async function packetStats(track: InputTrack) {
+  // Sampling every HLS variant downloads media that the viewer may never play.
+  if ((await track.input.getFormat()) === HLS) {
+    return { bitrate: (await track.getAverageBitrate()) ?? (await track.getBitrate()) ?? 0, frameRate: 0 };
+  }
+  try {
+    const stats = await track.computePacketStats(100);
+    return { bitrate: stats.averageBitrate, frameRate: stats.averagePacketRate };
+  } catch {
+    return { bitrate: 0, frameRate: 0 };
+  }
+}
+
+async function videoInfo(track: InputVideoTrack): Promise<VideoTrackInfo> {
+  return {
+    id: `video-${track.id}`,
+    codec: await track.getCodec(),
+    language: await track.getLanguageCode(),
+    name: await track.getName(),
+    width: await track.getCodedWidth(),
+    height: await track.getCodedHeight(),
+    rotation: await track.getRotation(),
+    ...(await packetStats(track)),
+    selected: false,
+    decodable: await track.canDecode(),
+  };
+}
+
+async function audioInfo(track: InputAudioTrack): Promise<AudioTrackInfo> {
+  return {
+    id: `audio-${track.id}`,
+    codec: await track.getCodec(),
+    language: await track.getLanguageCode(),
+    name: await track.getName(),
+    channels: await track.getNumberOfChannels(),
+    sampleRate: await track.getSampleRate(),
+    bitrate: (await packetStats(track)).bitrate,
+    selected: false,
+    decodable: await track.canDecode(),
+  };
+}
+
 export class TrackManager {
-  private input: Input | null = null;
   private videoTracks: Map<string, InputVideoTrack> = new Map();
   private audioTracks: Map<string, InputAudioTrack> = new Map();
   private videoTrackInfos: VideoTrackInfo[] = [];
@@ -27,95 +69,21 @@ export class TrackManager {
     this.selectedVideoTrack = null;
     this.selectedAudioTrack = null;
 
-    this.input = input;
-    await this.loadTracks();
-  }
+    const [videos, audio] = await Promise.all([getPlaybackVideoTracks(input), input.getAudioTracks()]);
+    [this.videoTrackInfos, this.audioTrackInfos] = await Promise.all([
+      Promise.all(videos.map(videoInfo)),
+      Promise.all(audio.map(audioInfo)),
+    ]);
+    for (const [i, track] of videos.entries()) this.videoTracks.set(this.videoTrackInfos[i].id, track);
+    for (const [i, track] of audio.entries()) this.audioTracks.set(this.audioTrackInfos[i].id, track);
 
-  private async loadTracks(): Promise<void> {
-    if (!this.input) return;
-
-    // Load video tracks
-    const videoTracks = await this.input.getVideoTracks();
-    this.videoTrackInfos = await Promise.all(
-      videoTracks.map(async (track) => {
-        const id = `video-${track.id}`;
-        this.videoTracks.set(id, track);
-
-        // Get packet statistics for bitrate and frame rate
-        let frameRate = 0;
-        let bitrate = 0;
-        try {
-          const stats = await track.computePacketStats(100);
-          frameRate = stats.averagePacketRate;
-          bitrate = stats.averageBitrate;
-        } catch {
-          // Ignore errors in stats computation
-        }
-
-        const info: VideoTrackInfo = {
-          id,
-          codec: track.codec,
-          language: track.languageCode,
-          name: track.name,
-          width: track.codedWidth,
-          height: track.codedHeight,
-          frameRate,
-          bitrate,
-          rotation: track.rotation,
-          selected: false,
-          decodable: await track.canDecode(),
-        };
-
-        return info;
-      })
+    const video = this.videoTrackInfos.find((track) => track.decodable);
+    if (video) this.selectVideoTrack(video.id);
+    const selected = this.getSelectedVideoTrack();
+    const firstAudio = this.audioTrackInfos.find(
+      (track, index) => track.decodable && (!selected || selected.canBePairedWith(audio[index]))
     );
-
-    // Load audio tracks
-    const audioTracks = await this.input.getAudioTracks();
-    this.audioTrackInfos = await Promise.all(
-      audioTracks.map(async (track) => {
-        const id = `audio-${track.id}`;
-        this.audioTracks.set(id, track);
-
-        // Get packet statistics for bitrate
-        let bitrate = 0;
-        try {
-          const stats = await track.computePacketStats(100);
-          bitrate = stats.averageBitrate;
-        } catch {
-          // Ignore errors in stats computation
-        }
-
-        const info: AudioTrackInfo = {
-          id,
-          codec: track.codec,
-          language: track.languageCode,
-          name: track.name,
-          channels: track.numberOfChannels,
-          sampleRate: track.sampleRate,
-          bitrate,
-          selected: false,
-          decodable: await track.canDecode(),
-        };
-
-        return info;
-      })
-    );
-
-    // Auto-select first decodable tracks
-    if (this.videoTrackInfos.length > 0) {
-      const firstDecodable = this.videoTrackInfos.find((t) => t.decodable);
-      if (firstDecodable) {
-        this.selectVideoTrack(firstDecodable.id);
-      }
-    }
-
-    if (this.audioTrackInfos.length > 0) {
-      const firstDecodable = this.audioTrackInfos.find((t) => t.decodable);
-      if (firstDecodable) {
-        this.selectAudioTrack(firstDecodable.id);
-      }
-    }
+    if (firstAudio) this.selectAudioTrack(firstAudio.id);
   }
 
   getVideoTracks(): VideoTrackInfo[] {
@@ -346,7 +314,6 @@ export class TrackManager {
     this.selectedVideoTrack = null;
     this.selectedAudioTrack = null;
     this.selectedSubtitleTrack = null;
-    this.input = null;
     this.onTrackChange = undefined;
   }
 
@@ -368,19 +335,8 @@ export class TrackManager {
     // Update info
     const idx = this.audioTrackInfos.findIndex((i) => i.id === key);
     if (idx !== -1) {
-      let bitrate = 0;
-      try {
-        const stats = await newTrack.computePacketStats(100);
-        bitrate = stats.averageBitrate;
-      } catch {}
-      this.audioTrackInfos[idx] = {
-        ...this.audioTrackInfos[idx],
-        codec: newTrack.codec,
-        channels: newTrack.numberOfChannels,
-        sampleRate: newTrack.sampleRate,
-        bitrate,
-        decodable: await newTrack.canDecode(),
-      };
+      const { id, selected, name, language } = this.audioTrackInfos[idx];
+      this.audioTrackInfos[idx] = { ...(await audioInfo(newTrack)), id, selected, name, language };
     }
   }
 
@@ -399,23 +355,8 @@ export class TrackManager {
 
     const idx = this.videoTrackInfos.findIndex((i) => i.id === key);
     if (idx !== -1) {
-      let frameRate = 0;
-      let bitrate = 0;
-      try {
-        const stats = await newTrack.computePacketStats(100);
-        frameRate = stats.averagePacketRate;
-        bitrate = stats.averageBitrate;
-      } catch {}
-      this.videoTrackInfos[idx] = {
-        ...this.videoTrackInfos[idx],
-        codec: newTrack.codec,
-        width: newTrack.codedWidth,
-        height: newTrack.codedHeight,
-        rotation: newTrack.rotation,
-        frameRate,
-        bitrate,
-        decodable: await newTrack.canDecode(),
-      };
+      const { id, selected, name, language } = this.videoTrackInfos[idx];
+      this.videoTrackInfos[idx] = { ...(await videoInfo(newTrack)), id, selected, name, language };
     }
   }
 }

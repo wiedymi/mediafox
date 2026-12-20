@@ -37,7 +37,7 @@ export class TrackSwitcher {
     if (videoTrack) {
       try {
         videoSupported = await this.locks.run('video', async () => {
-          if (videoTrack.codec !== null && (await videoTrack.canDecode())) {
+          if (await videoTrack.canDecode()) {
             return await this.deps.playbackController.trySetVideoTrack(videoTrack);
           }
           return false;
@@ -52,7 +52,7 @@ export class TrackSwitcher {
     if (audioTrack) {
       try {
         audioSupported = await this.locks.run('audio', async () => {
-          if (audioTrack.codec !== null && (await audioTrack.canDecode())) {
+          if (await audioTrack.canDecode()) {
             return await this.deps.playbackController.trySetAudioTrack(audioTrack);
           }
           return false;
@@ -82,7 +82,7 @@ export class TrackSwitcher {
     }
 
     const ok = await this.locks.run('video', async () => {
-      if (track.codec !== null && (await track.canDecode())) {
+      if (await track.canDecode()) {
         return await this.deps.playbackController.trySetVideoTrack(track);
       }
       return false;
@@ -109,7 +109,7 @@ export class TrackSwitcher {
     }
 
     const ok = await this.locks.run('audio', async () => {
-      if (track.codec !== null && (await track.canDecode())) {
+      if (await track.canDecode()) {
         return await this.deps.playbackController.trySetAudioTrack(track);
       }
       return false;

@@ -1,6 +1,7 @@
 import type { PlaybackController } from '../playback/controller';
 import { registerPrefetchedVideoData } from '../playback/renderer';
 import type { PluginManager } from '../plugins/manager';
+import { getMediaDuration } from '../sources/input';
 import type { PrefetchedTrackData, SourceManager } from '../sources/manager';
 import type { TrackManager } from '../tracks/manager';
 import type { LoadOptions, MediaInfo, MediaSource, PlayerEventMap } from '../types';
@@ -81,9 +82,13 @@ export class PlayerCore {
       // Load tracks
       await this.deps.trackManager.initialize(input);
 
+      const prefetchedData = sourceInfo.prefetchedData as PrefetchedTrackData | undefined;
+      const videoTrack = this.deps.trackManager.getPrimaryVideoTrack();
+      const audioTrack = this.deps.trackManager.getPrimaryAudioTrack();
+
       // Gather media info
       const [duration, format, mimeType, tags] = await Promise.all([
-        input.computeDuration(),
+        getMediaDuration(input, videoTrack, audioTrack),
         input.getFormat(),
         input.getMimeType(),
         input.getMetadataTags(),
@@ -109,14 +114,13 @@ export class PlayerCore {
       );
       this.deps.playbackController.setDuration(duration);
 
-      // Setup initial tracks using switcher
-      // Use prefetched tracks if available
-      const prefetchedData = sourceInfo.prefetchedData as PrefetchedTrackData | undefined;
-      const videoTrack = prefetchedData?.videoTrack ?? this.deps.trackManager.getPrimaryVideoTrack();
-      const audioTrack = prefetchedData?.audioTrack ?? this.deps.trackManager.getPrimaryAudioTrack();
-
       // Register prefetched video data for the track (will be consumed internally by renderer)
-      if (videoTrack && prefetchedData?.canvasSink && prefetchedData?.firstFrame) {
+      if (
+        videoTrack &&
+        prefetchedData?.videoTrack === videoTrack &&
+        prefetchedData.canvasSink &&
+        prefetchedData?.firstFrame
+      ) {
         registerPrefetchedVideoData(videoTrack, {
           canvasSink: prefetchedData.canvasSink,
           firstFrame: prefetchedData.firstFrame,
@@ -155,6 +159,25 @@ export class PlayerCore {
 
       // Update playlist item duration if in a playlist
       this.updateCurrentPlaylistItemDuration(duration);
+
+      if (duration === Infinity) {
+        // Resolve the final duration when a live playlist receives EXT-X-ENDLIST.
+        const tracks = [videoTrack, audioTrack].filter((track) => track !== null);
+        void input
+          .getDurationFromMetadata(tracks)
+          .then((end) => {
+            if (this.deps.sourceManager.getCurrentSource() !== sourceInfo || end === null || !Number.isFinite(end))
+              return;
+            this.deps.playbackController.setDuration(end);
+            this.deps.state.updateDuration(end);
+            this.deps.state.updateMediaInfo({ ...mediaInfo, duration: end });
+            this.updateCurrentPlaylistItemDuration(end);
+            this.deps.emit('durationchange', { duration: end });
+          })
+          .catch((error) => {
+            if (!input.disposed) logger.warn('Could not read final stream duration', error);
+          });
+      }
 
       // Execute afterLoad hooks
       await this.deps.pluginManager.executeAfterLoad(mediaInfo);

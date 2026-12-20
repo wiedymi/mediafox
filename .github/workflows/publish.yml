@@ -36,7 +36,7 @@ jobs:
       - name: Set up Node.js for Public NPM
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           registry-url: "https://registry.npmjs.org/"
 
       - name: Upgrade npm for trusted publishing
@@ -92,6 +92,9 @@ jobs:
 
       - name: Build MediaFox Packages
         run: bun run build
+
+      - name: Check playback and types
+        run: bun run test && bun run typecheck
 
       - name: Publish all packages to NPM Registry
         run: |

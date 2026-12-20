@@ -97,13 +97,14 @@ export class AudioManager {
     this.dispose();
 
     // Check if we can decode before throwing
-    if (track.codec === null) {
+    const codec = await track.getCodec();
+    if (codec === null) {
       throw new Error(`Unsupported audio codec`);
     }
 
     const canDecode = await track.canDecode();
     if (!canDecode) {
-      throw new Error(`Cannot decode audio track with codec: ${track.codec}`);
+      throw new Error(`Cannot decode audio track with codec: ${codec}`);
     }
 
     // Create sinks with matching sample rate

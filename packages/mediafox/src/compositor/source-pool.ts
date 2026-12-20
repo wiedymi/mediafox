@@ -1,11 +1,10 @@
 import {
-  ALL_FORMATS,
   AudioBufferSink,
   BlobSource,
   BufferSource,
   CanvasSink,
   FilePathSource,
-  Input,
+  type Input,
   type InputAudioTrack,
   type InputVideoTrack,
   ReadableStreamSource,
@@ -13,6 +12,7 @@ import {
   UrlSource,
   type WrappedCanvas,
 } from 'mediabunny';
+import { createMediaInput, getPlaybackVideoTracks, getTrackDuration } from '../sources/input';
 import type { MediaSource } from '../types';
 import type { CompositorSource, CompositorSourceOptions, SourceType } from './types';
 
@@ -283,7 +283,7 @@ export class SourcePool {
     const input = this.createInput(source);
 
     // Get video tracks
-    const videoTracks = await input.getVideoTracks();
+    const videoTracks = await getPlaybackVideoTracks(input);
     if (videoTracks.length === 0) {
       input.dispose();
       throw new Error('Source has no video track');
@@ -293,8 +293,9 @@ export class SourcePool {
     // Check if we can decode
     const canDecode = await videoTrack.canDecode();
     if (!canDecode) {
+      const codec = await videoTrack.getCodec();
       input.dispose();
-      throw new Error(`Cannot decode video track with codec: ${videoTrack.codec}`);
+      throw new Error(`Cannot decode video track with codec: ${codec}`);
     }
 
     // Create canvas sink for frame extraction with larger pool for smoother playback
@@ -303,7 +304,7 @@ export class SourcePool {
     });
 
     // Get duration
-    const duration = await videoTrack.computeDuration();
+    const duration = await getTrackDuration(videoTrack);
 
     // If the caller is scrubbing aggressively, we restart decoding from the requested time.
     // Keeping this threshold low avoids iterating through huge gaps in a single request.
@@ -341,8 +342,8 @@ export class SourcePool {
         audioBufferSink,
       },
       duration,
-      videoTrack.displayWidth,
-      videoTrack.displayHeight
+      await videoTrack.getDisplayWidth(),
+      await videoTrack.getDisplayHeight()
     );
 
     this.sources.set(id, videoSource);
@@ -400,12 +401,13 @@ export class SourcePool {
     // Check if we can decode
     const canDecode = await audioTrack.canDecode();
     if (!canDecode) {
+      const codec = await audioTrack.getCodec();
       input.dispose();
-      throw new Error(`Cannot decode audio track with codec: ${audioTrack.codec}`);
+      throw new Error(`Cannot decode audio track with codec: ${codec}`);
     }
 
     // Get duration
-    const duration = await audioTrack.computeDuration();
+    const duration = await getTrackDuration(audioTrack);
 
     // Create audio buffer sink for playback
     const audioBufferSink = new AudioBufferSink(audioTrack);
@@ -444,10 +446,7 @@ export class SourcePool {
       throw new Error('Unsupported source type');
     }
 
-    return new Input({
-      source: sourceObj,
-      formats: ALL_FORMATS,
-    });
+    return createMediaInput(sourceObj);
   }
 
   getSource(id: string): CompositorSource | undefined {
