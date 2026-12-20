@@ -47,6 +47,22 @@ async function audioInfo(track: InputAudioTrack): Promise<AudioTrackInfo> {
   };
 }
 
+async function inspectTracks<T extends InputTrack, I extends VideoTrackInfo | AudioTrackInfo>(
+  tracks: T[],
+  inspect: (track: T) => Promise<I>,
+  hls: boolean
+) {
+  const probes = tracks.map(async (track) => ({ track, info: await inspect(track) }));
+  if (!hls || tracks.length < 2) return { entries: await Promise.all(probes) };
+
+  // A master playlist can advertise an unavailable rendition. Keep each result with its original track.
+  const results = await Promise.allSettled(probes);
+  const entries = results.flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+  const failure = results.find((result) => result.status === 'rejected');
+  if (failure && (tracks[0].input.disposed || !entries.some(({ info }) => info.decodable))) throw failure.reason;
+  return { entries, failure };
+}
+
 export class TrackManager {
   private videoTracks: Map<string, InputVideoTrack> = new Map();
   private audioTracks: Map<string, InputAudioTrack> = new Map();
@@ -69,21 +85,34 @@ export class TrackManager {
     this.selectedVideoTrack = null;
     this.selectedAudioTrack = null;
 
-    const [videos, audio] = await Promise.all([getPlaybackVideoTracks(input), input.getAudioTracks()]);
-    [this.videoTrackInfos, this.audioTrackInfos] = await Promise.all([
-      Promise.all(videos.map(videoInfo)),
-      Promise.all(audio.map(audioInfo)),
+    const [videos, audio, format] = await Promise.all([
+      getPlaybackVideoTracks(input),
+      input.getAudioTracks(),
+      input.getFormat(),
     ]);
-    for (const [i, track] of videos.entries()) this.videoTracks.set(this.videoTrackInfos[i].id, track);
-    for (const [i, track] of audio.entries()) this.audioTracks.set(this.audioTrackInfos[i].id, track);
+    const [videoTracks, audioTracks] = await Promise.all([
+      inspectTracks(videos, videoInfo, format === HLS),
+      inspectTracks(audio, audioInfo, format === HLS),
+    ]);
 
-    const video = this.videoTrackInfos.find((track) => track.decodable);
-    if (video) this.selectVideoTrack(video.id);
-    const selected = this.getSelectedVideoTrack();
-    const firstAudio = this.audioTrackInfos.find(
-      (track, index) => track.decodable && (!selected || selected.canBePairedWith(audio[index]))
-    );
-    if (firstAudio) this.selectAudioTrack(firstAudio.id);
+    const failure = videoTracks.failure ?? audioTracks.failure;
+    const firstAudio = (video?: InputVideoTrack) =>
+      audioTracks.entries.find(({ track, info }) => info.decodable && (!video || video.canBePairedWith(track)));
+    const requirePair = !!failure && videos.length > 0 && audio.length > 0;
+    const video = videoTracks.entries.find(({ track, info }) => info.decodable && (!requirePair || firstAudio(track)));
+    if (requirePair && !video) throw failure.reason;
+    const sound = firstAudio(video?.track);
+
+    for (const { info, track } of videoTracks.entries) {
+      this.videoTracks.set(info.id, track);
+      this.videoTrackInfos.push(info);
+    }
+    for (const { info, track } of audioTracks.entries) {
+      this.audioTracks.set(info.id, track);
+      this.audioTrackInfos.push(info);
+    }
+    if (video) this.selectVideoTrack(video.info.id);
+    if (sound) this.selectAudioTrack(sound.info.id);
   }
 
   getVideoTracks(): VideoTrackInfo[] {

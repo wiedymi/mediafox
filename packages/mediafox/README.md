@@ -106,6 +106,8 @@ await player.play();
 
 Quality selection is manual. MediaFox excludes thumbnail playlists when regular video tracks exist. It reads bitrate from the playlist and reports 0 for unknown frame rates to avoid sampling every variant. Live streams report an infinite duration until they end. Use `Number.isFinite(player.duration)` before you show a seek bar.
 
+If a playlist lists an unavailable track, MediaFox can skip it during loading when a compatible track is available. If Mediabunny cannot read the timing reference for the stream, loading fails.
+
 If a track change fails, the selection promise rejects. MediaFox tries to restore the previous track. Read the selected tracks again if you need to update your controls. During playback it reads up to three seconds ahead on the selected HLS video track. This uses more bandwidth if you skip a section. The clock pauses when a sample is late. A video stall can cause another read of queued audio.
 
 ## Framework Packages

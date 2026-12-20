@@ -16,7 +16,7 @@
     },
     "packages/mediafox": {
       "name": "@mediafox/core",
-      "version": "1.3.2",
+      "version": "1.3.3",
       "devDependencies": {
         "@types/bun": "latest",
         "@webgpu/types": "^0.1.65",
@@ -28,13 +28,13 @@
     },
     "packages/react": {
       "name": "@mediafox/react",
-      "version": "1.3.2",
+      "version": "1.3.3",
       "devDependencies": {
         "@types/bun": "latest",
         "@types/react": "^18.3.18",
       },
       "peerDependencies": {
-        "@mediafox/core": "^1.3.2",
+        "@mediafox/core": "^1.3.3",
         "react": ">=18.0.0",
       },
     },
