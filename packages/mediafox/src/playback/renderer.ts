@@ -49,8 +49,6 @@ export class VideoRenderer {
   private currentFrame: WrappedCanvas | null = null;
   private nextFrame: WrappedCanvas | null = null;
   private disposed = false;
-  private renderingId = 0;
-  private currentSeekId = 0;
   private renderer: IRenderer | null = null;
   private rendererType: RendererType = 'canvas2d';
   private onRendererChange?: (type: RendererType) => void;
@@ -524,17 +522,9 @@ export class VideoRenderer {
 
       // Start iterator from 0 for next frames
       this.frameIterator = this.canvasSink.canvases(0);
-      // Skip first frame since we already have it
-      void this.frameIterator.next().then(() => {
-        void this.fetchNextFrame();
-      });
+      void this.fetchNextFrame();
     } else {
-      // Initialize the first frame normally
-      try {
-        await this.seek(startTime);
-      } catch (err) {
-        if (this.debug) console.error('Initial seek failed:', err);
-      }
+      await this.seek(startTime);
     }
 
     // Single render attempt after layout
@@ -550,185 +540,41 @@ export class VideoRenderer {
   }
 
   async seek(timestamp: number): Promise<void> {
-    this.cancelPendingDebouncedSeek();
+    if (!this.canvasSink) return;
+    void this.clearIterators();
 
-    if (!this.canvasSink) {
+    // Mediabunny starts with the frame covering the requested time. Continue from
+    // the same iterator so a seek never has to decode the segment twice.
+    const iterator = this.canvasSink.canvases(timestamp);
+    this.frameIterator = iterator;
+    let first: IteratorResult<WrappedCanvas, void>;
+    try {
+      first = await iterator.next();
+    } catch (error) {
+      if (iterator !== this.frameIterator) return;
+      this.frameIterator = null;
+      throw error;
+    }
+    if (iterator !== this.frameIterator) return;
+    if (first.done) {
+      this.frameIterator = null;
       return;
     }
 
-    this.renderingId++;
-    const currentRenderingId = this.renderingId;
-
-    // Increment seek ID to cancel any in-progress seek
-    this.currentSeekId++;
-    const seekId = this.currentSeekId;
-
-    // Dispose current iterator
-    if (this.frameIterator) {
-      try {
-        await this.frameIterator.return();
-      } catch {
-        // Iterator may already be closed
-      }
-      this.frameIterator = null;
+    const frame = first.value;
+    this.currentFrame = frame;
+    if (frame.canvas.width && frame.canvas.height) {
+      this.renderFrame(frame);
+    } else {
+      this.retryUntilCanvasReady(
+        frame,
+        () => {
+          if (this.currentFrame === frame) this.renderFrame(frame);
+        },
+        30
+      );
     }
-
-    // Clear current frames to ensure we don't show stale data
-    this.currentFrame = null;
-    this.nextFrame = null;
-
-    try {
-      // Strategy: Look backwards from the seek time to find the frame that should be displayed
-      // Video frames are typically decoded from keyframes, so we need to find the frame
-      // whose timestamp is at or just before the seek time
-      let targetFrame: WrappedCanvas | null = null;
-      let nextFrame: WrappedCanvas | null = null;
-      const SEEK_FRAME_MATCH_TOLERANCE = 0.001;
-
-      // First, try to get a frame slightly before the target to find the correct display frame
-      const lookbehindTime = Math.max(0, timestamp - 2);
-      const lookbehindIterator = this.canvasSink.canvases(lookbehindTime);
-
-      try {
-        // Iterate through frames until we find the one that should be displayed at target time
-        // This is the frame with timestamp <= target and next frame has timestamp > target
-        let previousFrame: WrappedCanvas | null = null;
-
-        for await (const frame of lookbehindIterator) {
-          // Check if a new seek has been triggered - if so, abort this one
-          if (seekId !== this.currentSeekId) {
-            return;
-          }
-
-          if (frame.timestamp <= timestamp) {
-            // This frame is at or before the target - it's a candidate
-            previousFrame = frame;
-          } else {
-            // This frame is after the target, so the previous frame is the one we want
-            nextFrame = frame;
-            break;
-          }
-
-          // Safety limit - don't iterate too far
-          if (frame.timestamp > timestamp + 5) {
-            break;
-          }
-        }
-
-        targetFrame = previousFrame;
-      } catch {
-        // Iterator error
-      } finally {
-        try {
-          await lookbehindIterator.return();
-        } catch {
-          // Iterator may already be closed
-        }
-      }
-
-      // Check again if a new seek was triggered during iteration
-      if (seekId !== this.currentSeekId) {
-        return;
-      }
-
-      // If we didn't find a frame looking backwards, try forward
-      if (!targetFrame) {
-        const forwardIterator = this.canvasSink.canvases(timestamp);
-        try {
-          const result = await forwardIterator.next();
-          // Check for cancellation
-          if (seekId !== this.currentSeekId) {
-            return;
-          }
-          if (result.value) {
-            targetFrame = result.value;
-          }
-        } catch {
-          // Iterator error
-        } finally {
-          try {
-            await forwardIterator.return();
-          } catch {
-            // Iterator may already be closed
-          }
-        }
-      }
-
-      if (currentRenderingId !== this.renderingId || this.disposed) {
-        return;
-      }
-
-      // Final cancellation check before setting up the frame
-      if (seekId !== this.currentSeekId) {
-        return;
-      }
-
-      // Set up the frame if we found one
-      if (targetFrame) {
-        this.currentFrame = targetFrame;
-        this.nextFrame = nextFrame;
-
-        // Draw the frame immediately if canvas has dimensions
-        if (targetFrame.canvas.width > 0 && targetFrame.canvas.height > 0) {
-          this.renderFrame(targetFrame);
-        } else {
-          this.retryUntilCanvasReady(targetFrame, () => this.renderFrame(targetFrame), 30);
-        }
-
-        // Set up iterator for continued playback from current frame position
-        const playbackIterator = this.canvasSink.canvases(targetFrame.timestamp);
-        this.frameIterator = playbackIterator;
-
-        let firstFrameAfterRestart: WrappedCanvas | null = null;
-        try {
-          const first = await playbackIterator.next();
-          // Check for cancellation
-          if (seekId !== this.currentSeekId) {
-            try {
-              await playbackIterator.return();
-            } catch {
-              // Iterator may already be closed
-            }
-            if (this.frameIterator === playbackIterator) {
-              this.frameIterator = null;
-            }
-            return;
-          }
-          firstFrameAfterRestart = first.value ?? null;
-        } catch {
-          // Iterator error
-        }
-
-        if (currentRenderingId !== this.renderingId || this.disposed) {
-          try {
-            await playbackIterator.return();
-          } catch {
-            // Iterator may already be closed
-          }
-          if (this.frameIterator === playbackIterator) {
-            this.frameIterator = null;
-          }
-          return;
-        }
-
-        // Only skip the first iterator frame if it matches the currently rendered frame.
-        // If it is already ahead, keep it as the next frame so playback doesn't jump.
-        if (
-          firstFrameAfterRestart &&
-          firstFrameAfterRestart.timestamp > targetFrame.timestamp + SEEK_FRAME_MATCH_TOLERANCE &&
-          (!this.nextFrame || firstFrameAfterRestart.timestamp < this.nextFrame.timestamp)
-        ) {
-          this.nextFrame = firstFrameAfterRestart;
-        }
-
-        // Get next frame if we don't have one
-        if (!this.nextFrame) {
-          void this.fetchNextFrame();
-        }
-      }
-    } catch {
-      // Iterator was closed or disposed during seek
-    }
+    void this.fetchNextFrame();
   }
 
   updateFrame(currentTime: number, isSeeking: boolean = false): { frameUpdated: boolean; isStarving: boolean } {
@@ -750,14 +596,13 @@ export class VideoRenderer {
       return result;
     }
 
-    // If we don't have a next frame, request one (if iterator exists)
-    // This is frame starvation - we're playing but have no frame ready
+    // A missing next frame only blocks playback once the current one expires.
+    // No iterator means audio-only playback or the end of the video track.
     if (!this.nextFrame) {
-      if (this.frameIterator) {
-        void this.fetchNextFrame();
-      }
       result.frameUpdated = false;
-      result.isStarving = true;
+      result.isStarving =
+        this.frameIterator !== null &&
+        (!this.currentFrame || currentTime >= this.currentFrame.timestamp + this.currentFrame.duration);
       return result;
     }
 
@@ -773,7 +618,9 @@ export class VideoRenderer {
           this.pendingSeekTime = null;
 
           if (seekTime !== null && !this.disposed) {
-            void this.seek(seekTime);
+            void this.seek(seekTime).catch((error) => {
+              if (this.debug) console.error('Catch-up seek failed:', error);
+            });
           }
         }, 100); // Wait 100ms before seeking to batch multiple "behind" detections
       }
@@ -808,40 +655,28 @@ export class VideoRenderer {
     return result;
   }
 
-  private async fetchNextFrame(currentTime?: number): Promise<void> {
+  // Only request a frame after consuming the previous one. Repeated animation
+  // ticks while a packet is delayed must not queue more reads.
+  private async fetchNextFrame(): Promise<void> {
     const iterator = this.frameIterator;
-    if (!iterator || this.disposed) return;
-
-    const currentRenderingId = this.renderingId;
-
+    if (!iterator) return;
     try {
-      let frame: WrappedCanvas | null = null;
-      let result = await iterator.next();
-      frame = result.value ?? null;
-
-      if (!frame || currentRenderingId !== this.renderingId || this.disposed) {
+      while (this.frameIterator === iterator) {
+        const result = await iterator.next();
+        if (this.frameIterator !== iterator) return;
+        if (result.done) {
+          this.frameIterator = null;
+          return;
+        }
+        // A prefetched frame can also be the first one yielded by the iterator.
+        if (this.currentFrame && result.value.timestamp <= this.currentFrame.timestamp) continue;
+        this.nextFrame = result.value;
         return;
       }
-
-      // If we have currentTime and this frame is way behind, skip frames
-      if (currentTime !== undefined) {
-        const SKIP_THRESHOLD = 0.1; // Skip if more than 100ms behind
-
-        while (frame && frame.timestamp < currentTime - SKIP_THRESHOLD) {
-          result = await iterator.next();
-          const nextFrame = result.value ?? null;
-
-          if (!nextFrame || currentRenderingId !== this.renderingId || this.disposed) {
-            break;
-          }
-
-          frame = nextFrame;
-        }
-      }
-
-      this.nextFrame = frame;
-    } catch {
-      // Iterator was closed or disposed during fetch
+    } catch (error) {
+      if (this.frameIterator !== iterator) return;
+      this.frameIterator = null;
+      if (this.debug) console.error('Frame read failed:', error);
     }
   }
 
@@ -1286,38 +1121,21 @@ export class VideoRenderer {
    * Called before disposing the input to prevent accessing disposed resources.
    */
   async clearIterators(): Promise<void> {
-    this.renderingId++;
     this.cancelPendingDebouncedSeek();
-
-    if (this.frameIterator) {
-      try {
-        await this.frameIterator.return();
-      } catch {
-        // Iterator may already be closed
-      }
-      this.frameIterator = null;
-    }
-
+    const iterator = this.frameIterator;
+    this.frameIterator = null;
     this.currentFrame = null;
     this.nextFrame = null;
+    try {
+      await iterator?.return();
+    } catch {
+      // Iterator may already be closed.
+    }
   }
 
   private async disposeVideoResources(): Promise<void> {
     this.disposed = true;
-    this.renderingId++;
-    this.cancelPendingDebouncedSeek();
-
-    if (this.frameIterator) {
-      try {
-        await this.frameIterator.return();
-      } catch {
-        // Iterator may already be closed
-      }
-      this.frameIterator = null;
-    }
-
-    this.currentFrame = null;
-    this.nextFrame = null;
+    await this.clearIterators();
     this.canvasSink = null;
     this.sampleSink = null;
     this.videoAspectRatio = null;
@@ -1325,14 +1143,7 @@ export class VideoRenderer {
 
   dispose(): void {
     this.disposed = true;
-    this.renderingId++;
-    this.cancelPendingDebouncedSeek();
-
-    if (this.frameIterator) {
-      // fire-and-forget – safe cleanup without throwing
-      void this.frameIterator.return();
-      this.frameIterator = null;
-    }
+    void this.clearIterators();
 
     if (this.renderer) {
       this.renderer.dispose();
@@ -1345,8 +1156,6 @@ export class VideoRenderer {
     // Clean up overlay canvas
     this.cleanupOverlayCanvas();
 
-    this.currentFrame = null;
-    this.nextFrame = null;
     this.canvasSink = null;
     this.sampleSink = null;
     this.onRendererChange = undefined;

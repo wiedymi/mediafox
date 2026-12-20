@@ -1,7 +1,5 @@
 import type { InputAudioTrack, InputVideoTrack } from 'mediabunny';
 import type { PlaybackController } from '../playback/controller';
-import type { SourceManager } from '../sources/manager';
-import type { Store } from '../state/store';
 import type { TrackManager } from '../tracks/manager';
 import type { PlayerEventMap } from '../types';
 import { KeyedLock } from '../utils/async-lock';
@@ -10,11 +8,9 @@ import { logger } from '../utils/logger';
 type EmitFn = <K extends keyof PlayerEventMap>(event: K, data: PlayerEventMap[K]) => void;
 
 export interface TrackSwitcherDeps {
-  sourceManager: SourceManager;
   trackManager: TrackManager;
   playbackController: PlaybackController;
   emit: EmitFn;
-  store: Store;
   getCurrentInput: () => import('mediabunny').Input | null;
 }
 
@@ -71,57 +67,65 @@ export class TrackSwitcher {
     return { videoSupported, audioSupported, warningMessage };
   }
 
-  async selectVideoTrack(trackManager: TrackManager, trackId: string | null): Promise<void> {
-    if (!trackManager.selectVideoTrack(trackId)) {
-      throw new Error(`Invalid video track ID: ${trackId}`);
-    }
-    const track = trackManager.getSelectedVideoTrack();
-    if (!track) {
-      await this.deps.playbackController.setVideoTrack(null);
-      return;
-    }
-
-    const ok = await this.locks.run('video', async () => {
-      if (await track.canDecode()) {
-        return await this.deps.playbackController.trySetVideoTrack(track);
-      }
-      return false;
-    });
-
-    if (!ok) {
-      this.deps.emit('warning', {
-        type: 'video-codec-unsupported',
-        message: `Video codec not supported.`,
-        error: undefined,
-      });
-      await this.deps.playbackController.setVideoTrack(null);
-    }
+  selectVideoTrack(id: string | null): Promise<void> {
+    const { trackManager, playbackController } = this.deps;
+    return this.switchTrack(
+      'video',
+      id,
+      trackManager.getVideoTrack(id),
+      () => trackManager.getSelectedVideoTrack(),
+      (track) => playbackController.trySetVideoTrack(track),
+      (selection) => trackManager.selectVideoTrack(selection)
+    );
   }
 
-  async selectAudioTrack(trackManager: TrackManager, trackId: string | null): Promise<void> {
-    if (!trackManager.selectAudioTrack(trackId)) {
-      throw new Error(`Invalid audio track ID: ${trackId}`);
-    }
-    const track = trackManager.getSelectedAudioTrack();
-    if (!track) {
-      await this.deps.playbackController.setAudioTrack(null);
-      return;
-    }
+  selectAudioTrack(id: string | null): Promise<void> {
+    const { trackManager, playbackController } = this.deps;
+    return this.switchTrack(
+      'audio',
+      id,
+      trackManager.getAudioTrack(id),
+      () => trackManager.getSelectedAudioTrack(),
+      (track) => playbackController.trySetAudioTrack(track),
+      (selection) => trackManager.selectAudioTrack(selection)
+    );
+  }
 
-    const ok = await this.locks.run('audio', async () => {
-      if (await track.canDecode()) {
-        return await this.deps.playbackController.trySetAudioTrack(track);
+  private async switchTrack<T extends InputVideoTrack | InputAudioTrack>(
+    kind: 'audio' | 'video',
+    id: string | null,
+    target: T | null,
+    current: () => T | null,
+    activate: (track: T | null) => Promise<boolean>,
+    select: (id: string | null) => void
+  ): Promise<void> {
+    if (id !== null && !target) throw new Error(`Invalid ${kind} track ID: ${id}`);
+    const input = this.deps.getCurrentInput();
+    await this.locks.run(kind, async () => {
+      if (this.deps.getCurrentInput() !== input) return;
+      const previous = current();
+      if (previous === target) return;
+      const supported = !target || (await target.canDecode());
+      if (this.deps.getCurrentInput() !== input) return;
+      if (!supported) {
+        const message = `Unsupported ${kind} codec`;
+        this.deps.emit('warning', { type: `${kind}-codec-unsupported`, message });
+        throw new Error(message);
       }
-      return false;
-    });
 
-    if (!ok) {
-      this.deps.emit('warning', {
-        type: 'audio-codec-unsupported',
-        message: `Audio codec not supported. Continuing without audio.`,
-        error: undefined,
-      });
-      await this.deps.playbackController.setAudioTrack(null);
-    }
+      // Don't publish a selection until the new decoder and its media are ready.
+      const ok = await activate(target);
+      if (this.deps.getCurrentInput() !== input) return;
+      if (!ok) {
+        const restored = await activate(previous);
+        if (this.deps.getCurrentInput() !== input) return;
+        if (!restored) {
+          await activate(null);
+          if (this.deps.getCurrentInput() === input) select(null);
+        }
+        throw new Error(`Could not load ${kind} track`);
+      }
+      select(id);
+    });
   }
 }

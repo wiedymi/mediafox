@@ -88,11 +88,9 @@ export class MediaFox {
     );
 
     this.trackSwitcher = new TrackSwitcher({
-      sourceManager: this.sourceManager,
       trackManager: this.trackManager,
       playbackController: this.playbackController,
       emit: this.emit.bind(this),
-      store: this.store,
       getCurrentInput: this.getCurrentInput,
     });
 
@@ -390,12 +388,12 @@ export class MediaFox {
 
   async selectVideoTrack(trackId: string | null): Promise<void> {
     this.checkDisposed();
-    await this.trackSwitcher.selectVideoTrack(this.trackManager, trackId);
+    await this.trackSwitcher.selectVideoTrack(trackId);
   }
 
   async selectAudioTrack(trackId: string | null): Promise<void> {
     this.checkDisposed();
-    await this.trackSwitcher.selectAudioTrack(this.trackManager, trackId);
+    await this.trackSwitcher.selectAudioTrack(trackId);
   }
 
   selectSubtitleTrack(trackId: string | null): void {

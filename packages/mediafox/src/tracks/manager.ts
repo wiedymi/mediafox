@@ -98,14 +98,20 @@ export class TrackManager {
     return [...this.subtitleTrackInfos];
   }
 
+  getVideoTrack(id: string | null): InputVideoTrack | null {
+    return id === null ? null : (this.videoTracks.get(id) ?? null);
+  }
+
+  getAudioTrack(id: string | null): InputAudioTrack | null {
+    return id === null ? null : (this.audioTracks.get(id) ?? null);
+  }
+
   getSelectedVideoTrack(): InputVideoTrack | null {
-    if (!this.selectedVideoTrack) return null;
-    return this.videoTracks.get(this.selectedVideoTrack) ?? null;
+    return this.getVideoTrack(this.selectedVideoTrack);
   }
 
   getSelectedAudioTrack(): InputAudioTrack | null {
-    if (!this.selectedAudioTrack) return null;
-    return this.audioTracks.get(this.selectedAudioTrack) ?? null;
+    return this.getAudioTrack(this.selectedAudioTrack);
   }
 
   getSelectedVideoTrackInfo(): VideoTrackInfo | null {

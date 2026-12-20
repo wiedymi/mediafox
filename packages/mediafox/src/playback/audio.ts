@@ -23,6 +23,7 @@ export class AudioManager {
   private queuedNodes: Set<AudioBufferSourceNode> = new Set();
   private startContextTime = 0;
   private startMediaTime = 0;
+  private bufferedUntil = Infinity;
   private pauseTime = 0;
   private playing = false;
   private volume = 1;
@@ -119,18 +120,20 @@ export class AudioManager {
   async play(fromTime: number = this.pauseTime): Promise<void> {
     if (this.playing || !this.bufferSink) return;
 
-    // Resume audio context if suspended
-    if (this.audioContext.state === 'suspended') {
-      await this.audioContext.resume();
-    }
-
     this.playbackId++;
     const currentPlaybackId = this.playbackId;
 
     this.playing = true;
     this.startContextTime = this.audioContext.currentTime;
     this.startMediaTime = fromTime;
+    this.bufferedUntil = fromTime;
     this.pauseTime = fromTime;
+
+    if (this.audioContext.state === 'suspended') {
+      await this.audioContext.resume();
+      // A pause, seek or track change can supersede a pending browser resume.
+      if (!this.playing || this.playbackId !== currentPlaybackId || !this.bufferSink) return;
+    }
 
     // Start iterator from current position
     this.bufferIterator = this.bufferSink.buffers(fromTime);
@@ -149,6 +152,7 @@ export class AudioManager {
           break;
         }
 
+        this.extendBuffer(timestamp + buffer.duration);
         const node = this.audioContext.createBufferSource();
         node.buffer = buffer;
         node.connect(this.gainNode);
@@ -180,13 +184,33 @@ export class AudioManager {
       }
     } catch {
       // Iterator was closed or disposed during scheduling
+    } finally {
+      if (this.bufferIterator === iterator) {
+        // A shorter audio track must not hold back the rest of the video.
+        this.extendBuffer(Infinity);
+        this.bufferIterator = null;
+      }
     }
   }
 
+  private extendBuffer(end: number): void {
+    if (this.isBuffering()) {
+      // Remove the time spent waiting before scheduling the newly arrived samples.
+      this.startMediaTime = this.bufferedUntil;
+      this.startContextTime = this.audioContext.currentTime;
+    }
+    this.bufferedUntil = Math.max(this.bufferedUntil, end);
+  }
+
+  isBuffering(): boolean {
+    return this.playing && this.getCurrentTime() >= this.bufferedUntil;
+  }
+
   private async waitForCatchup(targetTime: number): Promise<void> {
+    const iterator = this.bufferIterator;
     return new Promise((resolve) => {
       const checkInterval = setInterval(() => {
-        if (targetTime - this.getCurrentTime() < 1 || !this.playing) {
+        if (iterator !== this.bufferIterator || targetTime - this.getCurrentTime() < 1 || !this.playing) {
           clearInterval(checkInterval);
           resolve();
         }
@@ -236,7 +260,7 @@ export class AudioManager {
   getCurrentTime(): number {
     if (this.playing) {
       const elapsedContext = this.audioContext.currentTime - this.startContextTime;
-      return this.startMediaTime + elapsedContext * this.playbackRate;
+      return Math.min(this.bufferedUntil, this.startMediaTime + elapsedContext * this.playbackRate);
     }
     return this.pauseTime;
   }

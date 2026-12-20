@@ -50,6 +50,7 @@ export class PlayerCore {
           paused: true,
           ended: false,
           seeking: false,
+          waiting: false,
           error: null,
           mediaInfo: null,
           videoTracks: [],
@@ -136,6 +137,8 @@ export class PlayerCore {
         warningMessage += res.warningMessage;
         videoSupported = res.videoSupported;
         audioSupported = res.audioSupported;
+        if (!videoSupported) this.deps.trackManager.selectVideoTrack(null);
+        if (!audioSupported) this.deps.trackManager.selectAudioTrack(null);
       }
 
       if (!videoSupported && !audioSupported) {

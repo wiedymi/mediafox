@@ -1,4 +1,4 @@
-import type { InputAudioTrack, InputVideoTrack } from 'mediabunny';
+import { EncodedPacketSink, HLS, type InputAudioTrack, type InputVideoTrack } from 'mediabunny';
 import type { PluginManager } from '../plugins/manager';
 import { getTrackDuration } from '../sources/input';
 import { AudioManager } from './audio';
@@ -7,6 +7,7 @@ import type { RendererType, Rotation } from './renderers';
 
 // Constants for timing intervals
 const RENDER_INTERVAL_MS = 100; // Interval for background tab rendering
+const HLS_READ_AHEAD_SECONDS = 3;
 const SYNC_INTERVAL_MS = 250; // Interval for time update sync
 
 export interface PlaybackControllerOptions {
@@ -34,9 +35,9 @@ export class PlaybackController {
   private onEnded?: () => void;
   private onWaiting?: () => void;
   private onPlaying?: () => void;
-  private pendingSeekTime: number | null = null;
-  private isSeeking = false;
-  private seekRequestId = 0;
+  private pendingSeek: Promise<void> | null = null;
+  private videoPackets: EncodedPacketSink | null = null;
+  private lastReadAhead = -1;
 
   constructor(options: PlaybackControllerOptions = {}) {
     this.videoRenderer = new VideoRenderer({
@@ -54,12 +55,15 @@ export class PlaybackController {
   }
 
   async setVideoTrack(track: InputVideoTrack | null): Promise<void> {
+    this.videoPackets = null;
+    this.lastReadAhead = -1;
     if (!track) {
       this.videoRenderer.dispose();
       return;
     }
 
     await this.videoRenderer.setVideoTrack(track, this.getCurrentTime());
+    if ((await track.input.getFormat()) === HLS) this.videoPackets = new EncodedPacketSink(track);
     const duration = await getTrackDuration(track);
     this.duration = Math.max(this.duration, duration);
   }
@@ -77,21 +81,18 @@ export class PlaybackController {
   }
 
   async setAudioTrack(track: InputAudioTrack | null): Promise<void> {
-    const resumePlayback = this.playing;
-    const resumeTime = this.getCurrentTime();
-
     if (!track) {
       this.audioManager.dispose();
       return;
     }
 
     const trackDuration = await getTrackDuration(track);
-    const clampedResumeTime = Math.max(0, Math.min(resumeTime, trackDuration));
+    const clampedResumeTime = Math.max(0, Math.min(this.getCurrentTime(), trackDuration));
 
     await this.audioManager.setAudioTrack(track);
     await this.audioManager.seek(clampedResumeTime);
 
-    if (resumePlayback) {
+    if (this.playing && !this.pendingSeek) {
       await this.audioManager.play(clampedResumeTime);
     }
 
@@ -119,16 +120,20 @@ export class PlaybackController {
     if (this.playing) return;
 
     this.playing = true;
-    this.lastFrameTime = performance.now();
 
-    // If we're at the end, restart from beginning
-    if (this.currentTime >= this.duration) {
-      this.currentTime = 0;
-      await this.videoRenderer.seek(0);
+    try {
+      if (this.currentTime >= this.duration) {
+        this.currentTime = 0;
+        await this.videoRenderer.seek(0);
+      }
+      if (this.playing && !this.pendingSeek) await this.audioManager.play(this.currentTime);
+    } catch (error) {
+      this.pause();
+      throw error;
     }
 
-    // Start audio playback
-    await this.audioManager.play(this.currentTime);
+    if (!this.playing) return;
+    this.lastFrameTime = performance.now();
 
     // Start video rendering loop
     this.startRenderLoop();
@@ -140,6 +145,7 @@ export class PlaybackController {
   pause(): void {
     if (!this.playing) return;
 
+    this.currentTime = this.getCurrentTime();
     this.playing = false;
 
     // Clear waiting state without emitting playing event (we're pausing, not playing)
@@ -153,58 +159,26 @@ export class PlaybackController {
 
     // Stop sync interval
     this.stopSyncInterval();
-
-    // Update current time to audio time (most accurate)
-    if (this.audioManager.isPlaying()) {
-      this.currentTime = this.audioManager.getCurrentTime();
-    }
   }
 
   async seek(time: number): Promise<void> {
     const clampedTime = Math.max(0, Math.min(time, this.duration));
+    this.audioManager.pause();
     this.currentTime = clampedTime;
-
-    // Update UI immediately
-    if (this.onTimeUpdate) {
-      this.onTimeUpdate(this.currentTime);
-    }
-
-    // Latest-only seek behavior: keep only the newest target.
-    this.seekRequestId++;
-    this.pendingSeekTime = clampedTime;
-
-    if (!this.isSeeking) {
-      await this.processPendingSeeks();
-    }
-  }
-
-  private async processPendingSeeks(): Promise<void> {
-    if (this.isSeeking) return;
-    this.isSeeking = true;
-
+    // A new seek closes the previous iterator without waiting for network data.
+    const seek = this.videoRenderer.seek(clampedTime);
+    this.pendingSeek = seek;
+    this.onTimeUpdate?.(clampedTime);
     try {
-      while (this.pendingSeekTime !== null) {
-        const targetTime = this.pendingSeekTime;
-        this.pendingSeekTime = null;
-        const requestIdAtStart = this.seekRequestId;
-
-        // Seek video first so frame display responds quickly.
-        await this.videoRenderer.seek(targetTime);
-
-        // If a newer seek arrived while video seek was running, skip this audio seek.
-        if (requestIdAtStart !== this.seekRequestId) {
-          continue;
-        }
-
-        await this.audioManager.seek(targetTime);
-      }
+      await seek;
+      if (this.pendingSeek !== seek) return;
+      if (this.playing) await this.audioManager.play(clampedTime);
+      else await this.audioManager.seek(clampedTime);
     } finally {
-      this.isSeeking = false;
-    }
-
-    // Handle race where a seek arrived after loop exit but before isSeeking was reset.
-    if (this.pendingSeekTime !== null) {
-      await this.processPendingSeeks();
+      if (this.pendingSeek === seek) {
+        this.lastFrameTime = performance.now();
+        this.pendingSeek = null;
+      }
     }
   }
 
@@ -217,40 +191,42 @@ export class PlaybackController {
     const render = (requestNextFrame = true) => {
       if (!this.playing) return;
 
-      // Get accurate time from audio manager if available
-      if (this.isSeeking) {
-        // Keep requested seek time stable while async seek operations settle.
-      } else if (this.audioManager.isPlaying()) {
-        this.currentTime = this.audioManager.getCurrentTime();
-      } else {
-        // Fallback to manual time tracking
-        const now = performance.now();
-        const deltaTime = (now - this.lastFrameTime) / 1000;
-        this.lastFrameTime = now;
-        this.currentTime += deltaTime * this.playbackRate;
-      }
-
-      // Check for end of playback
-      if (this.currentTime >= this.duration) {
-        this.handleEnded();
-        return;
-      }
-
-      // Update video frame synchronously
-      const { isStarving } = this.videoRenderer.updateFrame(this.currentTime, this.isSeeking);
-
-      // Handle buffering state changes
-      if (isStarving && !this.isWaiting) {
-        this.isWaiting = true;
-        if (this.onWaiting) {
-          this.onWaiting();
+      const now = performance.now();
+      if (!this.pendingSeek) {
+        const delta = this.isWaiting ? 0 : ((now - this.lastFrameTime) / 1000) * this.playbackRate;
+        const time = this.audioManager.isPlaying() ? this.audioManager.getCurrentTime() : this.currentTime + delta;
+        // Warm Mediabunny's segment cache without decoding extra frames or fetching other variants.
+        const second = Math.floor(time);
+        if (this.videoPackets && second !== this.lastReadAhead && second + HLS_READ_AHEAD_SECONDS < this.duration) {
+          this.lastReadAhead = second;
+          void this.videoPackets.getKeyPacket(second + HLS_READ_AHEAD_SECONDS, { skipLiveWait: true }).catch(() => {
+            // The normal decoder path handles retries and errors.
+          });
         }
-      } else if (!isStarving && this.isWaiting) {
-        this.isWaiting = false;
-        if (this.onPlaying) {
-          this.onPlaying();
+        const { isStarving } = this.videoRenderer.updateFrame(time);
+        if (isStarving) {
+          // Hold at the end of the last frame. Stop only this player's scheduled audio.
+          const frame = this.videoRenderer.getCurrentFrame();
+          if (frame) this.currentTime = Math.max(this.currentTime, frame.timestamp + frame.duration);
+          this.audioManager.pause();
+        } else {
+          this.currentTime = time;
+          if (this.isWaiting && !this.audioManager.isPlaying()) void this.audioManager.play(time);
+        }
+
+        if (this.currentTime >= this.duration) {
+          this.handleEnded();
+          return;
+        }
+
+        const waiting = isStarving || this.audioManager.isBuffering();
+        if (waiting !== this.isWaiting) {
+          this.isWaiting = waiting;
+          if (waiting) this.onWaiting?.();
+          else this.onPlaying?.();
         }
       }
+      this.lastFrameTime = now;
 
       // Schedule next frame
       if (requestNextFrame) {
@@ -305,7 +281,7 @@ export class PlaybackController {
   }
 
   getCurrentTime(): number {
-    if (this.playing && !this.isSeeking && this.audioManager.isPlaying()) {
+    if (this.playing && !this.pendingSeek && this.audioManager.isPlaying()) {
       return this.audioManager.getCurrentTime();
     }
     return this.currentTime;
@@ -458,6 +434,8 @@ export class PlaybackController {
     // Reset time to beginning
     this.currentTime = 0;
     this.duration = 0;
+    this.pendingSeek = null;
+    this.videoPackets = null;
 
     // Clear iterators to stop in-flight async operations before input is disposed
     await Promise.all([this.videoRenderer.clearIterators(), this.audioManager.clearIterators()]);
@@ -465,16 +443,12 @@ export class PlaybackController {
     // Reset playback rate to default
     this.playbackRate = 1;
     this.lastFrameTime = 0;
-    this.seekRequestId++;
-    this.pendingSeekTime = null;
-    this.isSeeking = false;
   }
 
   dispose(): void {
     this.pause();
-    this.seekRequestId++;
-    this.pendingSeekTime = null;
-    this.isSeeking = false;
+    this.pendingSeek = null;
+    this.videoPackets = null;
     this.videoRenderer.dispose();
     this.audioManager.dispose();
     this.onTimeUpdate = undefined;

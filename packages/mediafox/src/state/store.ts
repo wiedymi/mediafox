@@ -206,6 +206,7 @@ export class Store implements StateStore {
       playing,
       paused: !playing,
       ended: false,
+      ...(!playing && { waiting: false }),
     });
   }
 
@@ -287,6 +288,7 @@ export class Store implements StateStore {
       ended,
       playing: false,
       paused: true,
+      waiting: false,
       state: ended ? 'ended' : this.state.state,
     });
   }
@@ -294,6 +296,7 @@ export class Store implements StateStore {
   updateLoadingState(): void {
     this.setState({
       state: 'loading',
+      waiting: false,
       playing: false,
       paused: true,
       ended: false,
